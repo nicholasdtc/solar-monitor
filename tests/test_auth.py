@@ -64,6 +64,16 @@ def test_the_login_page_has_a_form_and_no_error(browser):
     assert response.headers["cache-control"] == "no-store"
 
 
+def test_the_login_page_and_the_dashboard_have_the_sun_icon(browser):
+    """It's in the page itself, as the login page can't fetch anything before a login."""
+    pages = [browser.get("/login").text]
+    browser.post("/login", data={"username": "someone", "password": PASSWORD})
+    pages.append(browser.get("/").text)
+    assert "<title>Solar monitor</title>" in pages[1]
+    for page in pages:
+        assert re.search(r'<link rel="icon" href="data:image/svg\+xml,[^"#]+">', page)
+
+
 def test_the_right_login_gets_in(browser):
     response = browser.post("/login", data={"username": "someone", "password": PASSWORD})
     assert response.status_code == 303
