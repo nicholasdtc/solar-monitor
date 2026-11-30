@@ -64,7 +64,10 @@ inverter_writes.csv Every change this app sent to the inverter. Confirmed means 
                     username is who asked for it, empty from before there were accounts.
 setting_writes.csv  Every change this app sent to Backup mode (backup, 1 is on) or the battery's
                     limits in %: min_soc and reserve_soc stop discharging on-grid and in a power
-                    cut, max_soc stops charging. outcome and username are as in inverter_writes.csv.
+                    cut, max_soc stops charging. A one-off charge from the grid sets charge_power
+                    (% of the rating) and charge_soc (where it stops), then switches charge_on
+                    (1 is on); an empty username there is the app switching it off when due.
+                    outcome and username are as in inverter_writes.csv.
 meter_readings.csv  The electricity meter's half-hours, as imported from ESB Networks. day and
                     slot are its labels, on Irish clock time, and each is when the half-hour
                     ends: slot 1 ends at 00:30, slot 47 at 23:30, and slot 0 at midnight, so

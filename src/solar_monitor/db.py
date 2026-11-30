@@ -73,13 +73,27 @@ CREATE TABLE IF NOT EXISTS inverter_writes (
 CREATE TABLE IF NOT EXISTS setting_writes (
     id         INTEGER PRIMARY KEY,
     ts         INTEGER NOT NULL,        -- Unix seconds, from just before it was sent
-    setting    TEXT NOT NULL,           -- a key of control.SETTINGS, such as min_soc
+    setting    TEXT NOT NULL,           -- a key of control.SETTINGS or control.CHARGE_SETTINGS, such as min_soc
     old_value  INTEGER NOT NULL,        -- as read just before: what undo goes back to
     new_value  INTEGER NOT NULL,        -- what was sent
     outcome    TEXT NOT NULL,           -- as in inverter_writes
     held_value INTEGER,                 -- what the read-back found
     user_id    INTEGER,                 -- as in inverter_writes
     username   TEXT
+);
+
+-- Each one-off charge started from this app. Its writes are in setting_writes; this is what the
+-- collector needs to end it: when it has to stop, and what it was aiming for.
+CREATE TABLE IF NOT EXISTS charge_runs (
+    id         INTEGER PRIMARY KEY,
+    started    INTEGER NOT NULL,        -- Unix seconds, from just before the switch was sent
+    ends_at    INTEGER NOT NULL,        -- Unix seconds: the app switches it off then at the latest
+    percent    INTEGER NOT NULL,        -- the power asked for, % of the inverter's rating
+    target_soc INTEGER NOT NULL,        -- the level the inverter stops it at
+    user_id    INTEGER,                 -- as in inverter_writes
+    username   TEXT,
+    ended      INTEGER,                 -- Unix seconds, NULL while it runs
+    how        TEXT                     -- see control.CHARGE_ENDINGS
 );
 
 -- The electricity meter's half-hours, imported from ESB Networks. Kept by the meter's own labels,
@@ -1106,6 +1120,41 @@ def list_setting_writes(conn: sqlite3.Connection, limit: int = 20) -> list[dict[
         f"SELECT {', '.join(columns)} FROM setting_writes ORDER BY id DESC LIMIT ?", (limit,)
     ).fetchall()
     return [dict(zip(columns, row)) for row in rows]
+
+
+CHARGE_RUN_COLUMNS = ("id", "started", "ends_at", "percent", "target_soc", "username", "ended", "how")
+
+
+def add_charge_run(
+    conn: sqlite3.Connection, ends_at: int, percent: int, target_soc: int, by: Who | None = None
+) -> int:
+    """Called before the switch is sent, so the collector ends the charge even if the reply is lost."""
+    user_id, username = by or (None, None)
+    with conn:
+        cursor = conn.execute(
+            "INSERT INTO charge_runs (started, ends_at, percent, target_soc, user_id, username) VALUES (?, ?, ?, ?, ?, ?)",
+            (int(time.time()), ends_at, percent, target_soc, user_id, username),
+        )
+    return cursor.lastrowid
+
+
+def active_charge_run(conn: sqlite3.Connection) -> dict[str, object] | None:
+    """The charge that hasn't ended, if there is one. Only one is started at a time."""
+    row = conn.execute(
+        f"SELECT {', '.join(CHARGE_RUN_COLUMNS)} FROM charge_runs WHERE ended IS NULL ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    return dict(zip(CHARGE_RUN_COLUMNS, row)) if row else None
+
+
+def latest_charge_run(conn: sqlite3.Connection) -> dict[str, object] | None:
+    row = conn.execute(f"SELECT {', '.join(CHARGE_RUN_COLUMNS)} FROM charge_runs ORDER BY id DESC LIMIT 1").fetchone()
+    return dict(zip(CHARGE_RUN_COLUMNS, row)) if row else None
+
+
+def finish_charge_runs(conn: sqlite3.Connection, how: str) -> None:
+    """End every charge that hasn't ended, saying how."""
+    with conn:
+        conn.execute("UPDATE charge_runs SET ended = ?, how = ? WHERE ended IS NULL", (int(time.time()), how))
 
 
 _USER_FIELDS = ("id", "username", "password_hash", "admin", "permissions", "created", "last_login")

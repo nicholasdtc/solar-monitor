@@ -194,6 +194,7 @@ ROUTES = (
     _route("GET", r"/api/inverter-settings/writes", "schedule"),
     _route("PUT", r"/api/tou/[^/]+", "schedule", "inverter"),
     _route("PUT", r"/api/inverter-settings/[^/]+", "schedule", "inverter"),
+    _route("PUT DELETE", r"/api/charge", "schedule", "inverter"),  # A one-off charge, whose state is in /api/latest.
     # Suggestions only: changing a rule's settings writes nothing to the inverter.
     _route("GET", r"/api/automation", "schedule"),
     _route("PUT", r"/api/automation/[^/]+", "schedule", "edit"),

@@ -402,6 +402,13 @@
   .fold-toggle::before { content: "▾"; content: "▾" / ""; width: 0.8em; color: var(--ink-2); font-size: 0.8em; }
   .fold-toggle[aria-expanded="false"]::before { content: "▸"; content: "▸" / ""; }
   .fold-toggle:hover::before { color: var(--ink); }
+  .dash-charge {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 16px;
+    border-left: 4px solid var(--good); padding: 2px 0 2px 10px; margin-bottom: 12px;
+  }
+  .dash-charge[hidden], #dash-charge-result:empty { display: none; }
+  .charge-state { display: grid; gap: 6px; margin-bottom: 14px; }
+  .charge-state .actions { display: flex; flex-wrap: wrap; gap: 8px; }
   .dash-wx-warnings { display: flex; flex-direction: column; gap: 6px; }
   .dash-wx-warnings:empty { display: none; }
   a.dash-wx-warning {
@@ -1003,6 +1010,11 @@
       <button type="button" class="help flow-help" aria-label="About the paths" data-tip="Each box's total is measured. The split between paths is estimated: solar feeds the house first, then the battery, then the grid.">?</button>
     </div>
     <div class="pane now-pane" id="now-pane">
+      <div class="dash-charge" id="dash-charge" role="status" hidden>
+        <span><a href="#battery/charge" id="dash-charge-text"></a></span>
+        <button type="button" id="dash-charge-stop" hidden>Stop charging</button>
+      </div>
+      <p class="meta" id="dash-charge-result" role="status"></p>
       <div class="dash-wx-section" id="dash-wx" hidden>
         <div class="now-head">
           <h2><button type="button" class="fold-toggle" data-fold="weather" aria-expanded="true" aria-controls="dash-wx-body">Weather</button></h2>
@@ -1473,12 +1485,48 @@
     </div>
   </section>
 
+  <section class="view page" id="view-battery-charge" data-tab="battery" data-sub="charge" data-label="Charge now" data-perm="schedule" aria-label="Battery: Charge now" hidden>
+    <div class="pane">
+      <h2>Charge now</h2>
+      <p class="note">A one-off charge from the grid, before a storm say. The inverter stops it at the level you pick, and this app switches it off when the time is up or the battery stops charging, whichever comes first. It hasn't been tried while a TOU programme is running.</p>
+      <div class="charge-state" id="charge-state">
+        <p id="charge-status"></p>
+        <div class="actions"><button type="button" id="charge-stop" hidden>Stop charging</button></div>
+      </div>
+      <p class="note" id="charge-view-only" hidden>Viewing only: changing the inverter needs Write to inverter.</p>
+      <form class="edit tou-change" id="charge-form" hidden>
+        <h3>New charge</h3>
+        <div class="fields">
+          <label>Power, % of the rating<input id="charge-percent" type="number" min="5" max="100" step="1" value="50" required></label>
+          <label>Stop at, %<input id="charge-target" type="number" min="10" max="100" step="1" required></label>
+          <label>For at most<select id="charge-minutes">
+            <option value="15">15 min</option>
+            <option value="30">30 min</option>
+            <option value="60">1 h</option>
+            <option value="120" selected>2 h</option>
+            <option value="180">3 h</option>
+            <option value="240">4 h</option>
+            <option value="360">6 h</option>
+            <option value="480">8 h</option>
+            <option value="720">12 h</option>
+          </select></label>
+        </div>
+        <p class="note" id="charge-preview"></p>
+        <p class="note">Goes to the inverter at once: the power and stop level first, each read back, then the switch. Refused if a one-off charge is already on.</p>
+        <div class="actions">
+          <button id="charge-send" disabled>Start charging</button>
+        </div>
+      </form>
+      <p id="charge-result" role="status"></p>
+    </div>
+  </section>
+
   <section class="view page" id="view-battery-changes" data-tab="battery" data-sub="changes" data-label="Changes" data-perm="schedule" aria-label="Battery: Changes" hidden>
     <div class="pane">
       <h2>Changes made from this app <button type="button" class="help" aria-label="About this list" data-tip="Every change sent to the inverter, latest first. Changes made in SEMS+ aren't listed.">?</button></h2>
       <div class="scroll edit" tabindex="0" role="region" aria-label="Changes made from this app">
         <table>
-          <thead><tr><th>When</th><th><span tabindex="0" data-tip="—: from before accounts">Who</span></th><th class="num">#</th><th>Change</th><th>Result</th><th></th></tr></thead>
+          <thead><tr><th>When</th><th><span tabindex="0" data-tip="—: before accounts&#10;or this app">Who</span></th><th class="num">#</th><th>Change</th><th>Result</th><th></th></tr></thead>
           <tbody id="tou-writes"></tbody>
         </table>
       </div>
@@ -2322,6 +2370,7 @@
       }
       return [`TOU ${from.slot} cut-off, till ${from.end}`];
     }
+    if (from?.source === "charge") return ["One-off charge"];
     if (from?.source === "inverter") return ["Inverter limit"];
     if (from?.source === "fallback") return ["Charge limit unread"];
     return [];
@@ -2883,6 +2932,166 @@
   $("limit-cancel").addEventListener("click", closeLimitChange);
 
   /*
+    A one-off charge from the grid, with the inverter's own fast charge switch, as SEMS+ calls
+    Immediate Charging. The inverter stops it at its level. The server switches it off when its time
+    is up or the battery stops charging, but only one started from here: it knows nothing of the others.
+  */
+  const CHARGE_ENDINGS = {
+    stopped: "stopped", time: "time up", target: "reached its level", idle: "stopped charging", off: "switched off elsewhere",
+  };
+  const CHARGE_LOWEST_TARGET = 10; // As the server allows.
+  let chargeSending = false;
+
+  const hoursMinutes = (minutes) => {
+    const whole = Math.round(minutes);
+    const [h, m] = [Math.floor(whole / 60), whole % 60];
+    return h ? (m ? `${h} h ${m} min` : `${h} h`) : `${m} min`;
+  };
+  // A time today as a clock time, otherwise with its date.
+  const whenText = (ms) => (isoDay(ms) === isoDay(Date.now()) ? clockTime(ms) : dateTime(ms));
+
+  // Whether a one-off charge is on, as last read: null if unknown.
+  function chargeOn() {
+    const on = latest?.charge?.on;
+    return Number.isInteger(on) ? on !== 0 : null;
+  }
+  // The run this app started and hasn't ended yet, if any.
+  function chargeRun() {
+    const run = latest?.charge?.run;
+    return run && !run.ended ? run : null;
+  }
+
+  // The lowest and highest the stop level can be: above the battery now, up to the ceiling. Null if they aren't known.
+  function chargeTargetRange() {
+    const soc = values.battery_soc;
+    const ceiling = settingValue("max_soc");
+    if (!isNum(soc) || ceiling === null) return null;
+    const lowest = Math.max(CHARGE_LOWEST_TARGET, Math.floor(soc) + 1);
+    return lowest <= ceiling ? [lowest, ceiling] : null;
+  }
+
+  // The power in kW, and how long the battery takes to get there or where it is when the time's up.
+  function chargePreview(percent, target, minutes) {
+    const rated = latest?.device?.rated_power_w;
+    const capacity = latest?.battery_capacity?.kwh;
+    const soc = values.battery_soc;
+    if (!isNum(rated) || rated <= 0) return "The inverter's rating isn't known yet.";
+    const kw = (percent / 100) * rated / 1000;
+    const power = `About ${number(kw, 2)} kW.`;
+    if (!isNum(capacity) || capacity <= 0 || !isNum(soc)) return `${power} How long it takes needs the battery's capacity and charge.`;
+    const needed = ((target - soc) / 100) * capacity / kw * 60;
+    if (needed > minutes) {
+      const reached = Math.floor(soc + (minutes / 60) * kw / capacity * 100);
+      return `${power} The time is up first, at about ${reached}%.`;
+    }
+    return `${power} Reaches ${target}% in about ${hoursMinutes(needed)}, if the battery takes it all.`;
+  }
+
+  function updateChargeSend() {
+    const range = chargeTargetRange();
+    const target = $("charge-target");
+    target.min = range ? String(range[0]) : String(CHARGE_LOWEST_TARGET);
+    target.max = range ? String(range[1]) : "100";
+    if (range && target.value === "") target.value = String(range[1]);
+    const percent = $("charge-percent");
+    const fine = range && percent.value !== "" && target.value !== "" && percent.checkValidity() && target.checkValidity();
+    $("charge-preview").textContent = !range
+      ? "Waiting for the battery's charge and ceiling to be read, or it's at the ceiling already."
+      : !fine
+        ? `Power from ${percent.min} to 100%, and a stop level from ${range[0]} to ${range[1]}%, the ceiling.`
+        : chargePreview(Number(percent.value), Number(target.value), Number($("charge-minutes").value));
+    $("charge-send").disabled = chargeSending || !fine || chargeOn() !== false;
+  }
+
+  function renderCharge() {
+    const charge = latest?.charge;
+    const on = chargeOn();
+    const run = chargeRun();
+    const canSend = may("inverter");
+    let text;
+    if (!charge) text = "The one-off charge hasn't been read yet.";
+    else if (on === null) text = "Couldn't read whether a one-off charge is on.";
+    else if (on && run) {
+      const by = run.username ? ` by ${run.username}` : "";
+      text = `Charging from the grid at ${run.percent}%, to ${run.target_soc}%. Started ${whenText(run.started * 1000)}${by}, `
+        + `and switched off at ${whenText(run.ends_at * 1000)} if it's still on.`;
+    } else if (on) {
+      const at = isNum(charge.percent) ? ` at ${charge.percent}%` : "";
+      const to = isNum(charge.soc) ? `, to ${charge.soc}%` : "";
+      text = `A one-off charge started elsewhere is on${at}${to}. This app won't switch it off by itself.`;
+    } else {
+      text = "No one-off charge is on.";
+      const last = charge.run;
+      if (last?.ended) {
+        text += ` The last, to ${last.target_soc}%, started ${whenText(last.started * 1000)} and ended ${whenText(last.ended * 1000)}: `
+          + `${CHARGE_ENDINGS[last.how] ?? last.how ?? "ended"}.`;
+      }
+    }
+    if (charge?.problem) text += ` Switching it off failed, and it's tried again each minute: ${charge.problem}`;
+    $("charge-status").textContent = text;
+    $("charge-stop").hidden = !(on && canSend);
+    $("charge-stop").disabled = chargeSending;
+    $("charge-view-only").hidden = canSend;
+    $("charge-form").hidden = !canSend || on !== false;
+    updateChargeSend();
+
+    $("dash-charge").hidden = !on;
+    $("dash-charge-text").textContent = !on ? ""
+      : `${run ? `Charging from the grid to ${run.target_soc}%, till ${whenText(run.ends_at * 1000)}` : "One-off charge on, started elsewhere"}`
+        + `${charge.problem ? ". Switching off failed" : ""}`;
+    $("dash-charge-stop").hidden = !canSend;
+    $("dash-charge-stop").disabled = chargeSending;
+  }
+
+  // Starts or stops a one-off charge and says how it went, on this page and the dashboard.
+  async function sendCharge(method, body) {
+    if (chargeSending) return;
+    chargeSending = true;
+    renderCharge();
+    const say = (text) => { $("charge-result").textContent = text; $("dash-charge-result").textContent = text; };
+    say(method === "PUT" ? "Sending the charge, then reading it back…" : "Switching the charge off, then reading it back…");
+    let message;
+    try {
+      const response = await fetch("/api/charge", {
+        method,
+        cache: "no-store",
+        ...(body ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {}),
+      });
+      const answer = await response.json().catch(() => null);
+      if (response.ok) {
+        message = method === "PUT"
+          ? `Charging to ${body.target_soc}% at ${body.percent}%, for ${hoursMinutes(body.minutes)} at most. Confirmed by reading it back.`
+          : answer?.outcome === "unchanged" ? "It was off already, so nothing was sent." : "Switched off. Confirmed by reading it back.";
+      } else if (response.status === 405 || (response.status === 404 && answer?.detail === "Not Found")) {
+        message = "Restart the dashboard to charge from here. Nothing was sent.";
+      } else {
+        message = typeof answer?.detail === "string" ? answer.detail : `Couldn't do that: the server answered ${response.status}.`;
+      }
+    } catch {
+      message = "Can't reach the dashboard server, so it isn't known whether that arrived. Check here or in SEMS+ before relying on it.";
+    }
+    chargeSending = false;
+    say(message);
+    await refresh();
+    renderCharge();
+    await refreshSettingWrites();
+  }
+
+  for (const id of ["charge-percent", "charge-target", "charge-minutes"]) $(id).addEventListener("input", updateChargeSend);
+  $("charge-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (chargeSending || $("charge-send").disabled) return;
+    sendCharge("PUT", {
+      percent: Number($("charge-percent").value),
+      target_soc: Number($("charge-target").value),
+      minutes: Number($("charge-minutes").value),
+    });
+  });
+  $("charge-stop").addEventListener("click", () => sendCharge("DELETE"));
+  $("dash-charge-stop").addEventListener("click", () => sendCharge("DELETE"));
+  if (!may("schedule")) $("dash-charge-text").removeAttribute("href"); // The Battery tab isn't open to them.
+
+  /*
     TOU programmes, on the Battery tab. The change panel sits outside the table, so a new
     reading can't redraw it while someone is typing. It holds the bytes the programme had when it
     was opened, and the server refuses the change if the inverter no longer holds those.
@@ -3034,6 +3243,12 @@
   function settingWriteRow(write, undone) {
     const undo = el("td");
     const { setting } = write;
+    if (setting.startsWith("charge_")) { // A one-off charge's, which is started again rather than reverted.
+      const change = setting === "charge_on"
+        ? `One-off charge switched ${write.new_value ? "on" : "off"}`
+        : `One-off charge ${setting === "charge_soc" ? "stop level" : "power"} ${write.old_value}% to ${write.new_value}%`;
+      return [el("td", "num"), el("td", "", change), undo];
+    }
     if (!undone.has(setting) && write.outcome === "confirmed" && settingsChangeable && may("inverter") && settingValue(setting) === write.new_value
         && (setting === "backup" || limitRange(setting))) {
       const revert = touButton(`Revert to ${settingText(setting, write.old_value)}`, () => setting === "backup"
@@ -3254,6 +3469,7 @@
   function render() {
     if (latest?.readings) values = Object.fromEntries(latest.readings.map((r) => [r.id, r.value]));
     renderModes();
+    renderCharge();
     renderTou();
     renderConnection();
     const stopsAt = latest?.battery_limits?.min_soc ?? null;

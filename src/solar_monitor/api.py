@@ -182,6 +182,15 @@ class SettingIn(BaseModel):
     value: Annotated[int, Field(strict=True, ge=0, le=100)]
 
 
+class ChargeIn(BaseModel):
+    """A one-off charge: its power in % of the rating, the level it stops at, and how long it may run.
+    control.start_charge has the narrower ranges."""
+
+    percent: Annotated[int, Field(strict=True, ge=1, le=100)]
+    target_soc: Annotated[int, Field(strict=True, ge=1, le=100)]
+    minutes: Annotated[int, Field(strict=True, ge=1, le=24 * 60)]
+
+
 def _write_details(write: dict[str, object]) -> dict[str, object]:
     """What a write changed, and the programme as it was before, so the page can offer to put it back."""
     old, new = bytes.fromhex(write["old_bytes"]), bytes.fromhex(write["new_bytes"])
@@ -300,9 +309,9 @@ def _history_summary(row: dict[str, object]) -> str:
         described = "; ".join(f"{c['field']} {c['old']} → {c['new']}" for c in changes) if changes else "changed"
         return f"TOU programme {row['slot']}: {described}"
     if row["source"] == "setting":
-        setting = control.SETTINGS.get(row["setting"])
+        setting = control.SETTINGS.get(row["setting"]) or control.CHARGE_SETTINGS.get(row["setting"])
         label = setting.label.removeprefix("The ").capitalize() if setting else str(row["setting"])
-        if row["setting"] == "backup":
+        if row["setting"] in ("backup", "charge_on"):
             return f"{label} {'on' if row['old'] else 'off'} → {'on' if row['new'] else 'off'}"
         return f"{label} {row['old']}% → {row['new']}%"
     return str(row["summary"])
@@ -455,12 +464,15 @@ def create_app(collector: Collector, fetch: Fetch | None = None) -> FastAPI:
         return planning.smoothed_power([power_w for _, power_w, _ in recent])
 
     def charge_limit() -> tuple[float, dict[str, object]]:
-        """Where charging stops now, and what sets it: the inverter's overall limit, or the
-        cut-off of the TOU charge period running now if that's lower."""
+        """Where charging stops now, and what sets it: the inverter's overall limit, or the stop level
+        of a one-off charge that's on, or else the cut-off of the TOU charge period running now if that's lower."""
         upper = collector.latest.get("battery_limits", {}).get("max_soc")
         limit, source = (upper, {"source": "inverter"}) if upper is not None else (
             planning.FALLBACK_MAX_SOC, {"source": "fallback"}
         )
+        charge = collector.latest.get("charge") or {}
+        if charge.get("on") == 1 and isinstance(charge.get("soc"), int) and 0 < charge["soc"] <= limit:
+            return charge["soc"], {"source": "charge"}
         period = running_charge_period(collector.latest.get("schedule"), datetime.now())
         if period and period["cutoff_soc"] <= limit:
             limit, source = period["cutoff_soc"], {"source": "period", "slot": period["slot"], "end": period["end"]}
@@ -563,7 +575,8 @@ def create_app(collector: Collector, fetch: Fetch | None = None) -> FastAPI:
         body = {
             **collector.latest,
             "battery_estimate": battery_estimate(),
-            "overhead": {**overhead(), "now": overhead_now()},
+            "battery_capacity": capacity(),  # Also when there's no estimate, for the one-off charge's preview.
+            "overhead":{**overhead(), "now": overhead_now()},
             "clear_sky": clear_sky_now(),
         }
         return Response(json.dumps(body, default=str), media_type="application/json")
@@ -871,6 +884,32 @@ def create_app(collector: Collector, fetch: Fetch | None = None) -> FastAPI:
         except control.Unconfirmed as problem:
             raise HTTPException(status_code=502, detail=str(problem)) from None
         return result
+
+    @app.put("/api/charge")
+    async def api_start_charge(charge: ChargeIn, request: Request) -> dict[str, object]:
+        """Start a one-off charge. Its state is in /api/latest, under charge."""
+        if not _may_change_inverter(request):
+            raise HTTPException(status_code=403, detail="Changing the inverter needs the app's login, so nothing was sent.")
+        try:
+            return await collector.start_charge(
+                charge.percent, charge.target_soc, charge.minutes, auth.current_user(request).who
+            )
+        except control.Refused as refused:
+            raise HTTPException(status_code=409, detail=str(refused)) from None
+        except control.Unconfirmed as problem:
+            raise HTTPException(status_code=502, detail=str(problem)) from None
+
+    @app.delete("/api/charge")
+    async def api_stop_charge(request: Request) -> dict[str, object]:
+        """Switch a one-off charge off, whoever started it."""
+        if not _may_change_inverter(request):
+            raise HTTPException(status_code=403, detail="Changing the inverter needs the app's login, so nothing was sent.")
+        try:
+            return await collector.stop_charge(auth.current_user(request).who)
+        except control.Refused as refused:
+            raise HTTPException(status_code=409, detail=str(refused)) from None
+        except control.Unconfirmed as problem:
+            raise HTTPException(status_code=502, detail=str(problem)) from None
 
     @app.get("/api/meter")
     async def api_meter() -> Response:

@@ -2,8 +2,9 @@
 
 Page refreshes only see its latest result, so opening more tabs never adds load on
 the inverter. Readings are buffered and saved in batches, to spare the Pi's SD card,
-so a crash or power cut can lose up to FLUSH_SECONDS of samples. Polling only reads:
-a change someone asks for pauses it and goes through control.py.
+so a crash or power cut can lose up to FLUSH_SECONDS of samples. Polling only reads, except
+to switch off a one-off charge this app started once it's due: a change someone asks for
+pauses it and goes through control.py.
 """
 
 from __future__ import annotations
@@ -81,6 +82,7 @@ class Collector:
         self.buffer: list[db.Sample] = []
         self.storage: dict[str, object] = {"saved": 0, "pending": 0, "saved_at": None, "error": None}
         self.latest: dict[str, object] = {"poll_seconds": POLL_SECONDS, "storage": self.storage}
+        self.charge_watch = control.ChargeWatch()
 
     def flush(self) -> None:
         """Save the buffer. If that fails, keep it for the next try and report the failure."""
@@ -137,6 +139,64 @@ class Collector:
                 self.latest["battery_limits"] = await read_battery_limits(self.inverter)
                 self.latest["schedule"] = {**await read_schedule(self.inverter), "read_at": timestamp()}
 
+    async def start_charge(
+        self, percent: int, target_soc: int, minutes: int, by: db.Who | None = None
+    ) -> dict[str, object]:
+        """Start a one-off charge, between polls. Whatever happens, `latest` then shows what the inverter holds."""
+        async with self.talking:
+            if self.inverter is None:
+                raise control.Refused("The inverter isn't connected at the moment, so nothing was sent.")
+            try:
+                result = await control.start_charge(self.inverter, self.conn, percent, target_soc, minutes, by)
+                log(f"One-off charge started{_by(by)}: {percent}% to {target_soc}%, {minutes} min at most")
+                return result
+            except control.Unconfirmed as problem:
+                log(f"One-off charge start{_by(by)} wasn't confirmed: {problem}")
+                raise
+            finally:
+                await self._refresh_charge()
+
+    async def stop_charge(self, by: db.Who | None = None) -> dict[str, object]:
+        """Switch a one-off charge off, between polls, whoever started it."""
+        async with self.talking:
+            if self.inverter is None:
+                raise control.Refused("The inverter isn't connected at the moment, so nothing was sent.")
+            try:
+                result = await control.stop_charge(self.inverter, self.conn, by)
+                if result["outcome"] == "confirmed":
+                    log(f"One-off charge stopped{_by(by)}")
+                return result
+            except control.Unconfirmed as problem:
+                log(f"One-off charge stop{_by(by)} wasn't confirmed: {problem}")
+                raise
+            finally:
+                await self._refresh_charge()
+
+    async def _refresh_charge(self) -> None:
+        """After a start or stop: read the registers again, and let the next stop by the collector go at once."""
+        watch = self.charge_watch
+        watch.held = await control.read_charge(self.inverter)
+        watch.read_at = time.time()
+        watch.quiet = 0
+        watch.tried_stop_at = 0
+        watch.problem = None
+        self.latest["charge"] = control.charge_status(self.conn, watch)
+
+    async def _watch_charge(self, values: dict[str, object]) -> None:
+        """End a one-off charge when it's due. Its own failures are logged, and never cost the poll."""
+        before = (self.latest.get("charge") or {}).get("run")
+        try:
+            charge = await control.watch_charge(self.inverter, self.conn, values, self.charge_watch, SETTINGS_SECONDS)
+        except Exception as error:
+            log(f"Watching the one-off charge failed: {type(error).__name__}: {error}")
+            return
+        run = charge["run"]
+        if before and run and before["id"] == run["id"] and not before["ended"] and run["ended"]:
+            log(f"One-off charge ended: {run['how']}")
+        if charge["problem"] and charge["problem"] != (self.latest.get("charge") or {}).get("problem"):
+            log(f"Switching the one-off charge off failed: {charge['problem']}")
+        self.latest["charge"] = charge
+
     async def run(self) -> None:
         """Keep `latest` current. After a failure the last good readings stay, with `error` set."""
         flushed_at = time.monotonic()
@@ -157,6 +217,7 @@ class Collector:
                         settings_read_at = time.monotonic()
                     values = await self.inverter.read_runtime_data()
                     sensors = {sensor.id_: sensor for sensor in self.inverter.sensors()}
+                    await self._watch_charge(values)
                 self.latest["readings"] = [
                     {
                         "id": sensor_id,
